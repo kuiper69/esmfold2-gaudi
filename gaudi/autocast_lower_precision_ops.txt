@@ -1,0 +1,12 @@
+addmm
+addbmm
+baddbmm
+bmm
+conv1d
+conv2d
+conv3d
+dot
+linear
+matmul
+mm
+mv
