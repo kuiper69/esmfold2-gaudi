@@ -29,6 +29,7 @@ from esm.models.esmfold2.constants import MOL_TYPE_NONPOLYMER
 from esm.models.esmfold2.fp8 import convert_esmc_to_fp8_
 from esm.models.esmfold2.hf_checkpoint import hf_state_dict_to_native, is_hf_layout
 from esm.models.esmfold2.layers import (
+    _amp_on,
     _VALID_MEMORY_MODES,
     CHAR_VOCAB_SIZE,
     MAX_ATOMIC_NUMBER,
@@ -279,7 +280,7 @@ class ConfidenceHead(nn.Module):
         # FoldingTrunk handles the bf16 cast internally during inference so
         # each block's fused trimul engages. In-place residual avoids an
         # extra fp32 pair allocation.
-        with torch.amp.autocast("cuda", enabled=pair.is_cuda, dtype=torch.bfloat16):
+        with torch.amp.autocast(pair.device.type, enabled=_amp_on(pair.device), dtype=torch.bfloat16):
             pair_delta = self.folding_trunk(pair, pair_attention_mask=pair_mask)
         pair.add_(pair_delta.float())
         del pair_delta
@@ -425,7 +426,7 @@ class ConfidenceHead(nn.Module):
             )
             for lo, hi in row_bands(R):
                 trunk_in[:, lo:hi] = pair_band(lo, hi)[0]
-            with torch.amp.autocast("cuda", enabled=z.is_cuda, dtype=torch.bfloat16):
+            with torch.amp.autocast(z.device.type, enabled=_amp_on(z.device), dtype=torch.bfloat16):
                 trunk_out = self.folding_trunk(
                     trunk_in, pair_attention_mask=pair_mask[i : i + 1], inplace=True
                 )
@@ -1175,7 +1176,7 @@ class EsmFold2Model(HubPreTrainedModel):
         if self._esmc_parked:
             self.esmc.to(self.device)
             self._esmc_parked = False
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        with torch.autocast(device_type=input_ids.device.type, enabled=_amp_on(input_ids.device), dtype=torch.bfloat16):
             return compute_lm_hidden_states(
                 self.esmc,
                 input_ids,
@@ -1912,8 +1913,8 @@ class EsmFold2Model(HubPreTrainedModel):
         ).unsqueeze(-1)
         atom_to_token = atom_to_token * atm_mask.long()
 
-        use_amp = ref_pos.device.type == "cuda"
-        with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
+        use_amp = _amp_on(ref_pos.device)
+        with torch.amp.autocast(ref_pos.device.type, enabled=use_amp, dtype=torch.bfloat16):
             x_inputs = self.inputs_embedder(
                 aatype=res_type_oh,
                 profile=profile.float(),
@@ -1965,7 +1966,7 @@ class EsmFold2Model(HubPreTrainedModel):
                 max_inference_sigma=max_inference_sigma,
             )
 
-        with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
+        with torch.amp.autocast(ref_pos.device.type, enabled=use_amp, dtype=torch.bfloat16):
             # CP (sharded pair-init): build z_init / rel_pos / token_bonds directly
             # as 2-D-sharded DTensors so the full L×L pair is never resident on any
             # rank (the init-phase peak that made CP OOM at short L). Installed with

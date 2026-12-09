@@ -127,6 +127,14 @@ except Exception:
 from esm.models.esmfold2 import rowpair
 from esm.models.esmfold2.config import EsmFold2Config
 
+
+
+def _amp_on(device: torch.device) -> bool:
+    """bf16 autocast: always on CUDA (upstream); on HPU only when ESMFOLD2_HPU_AMP=1 (Gaudi port)."""
+    return device.type == "cuda" or (
+        device.type == "hpu" and os.environ.get("ESMFOLD2_HPU_AMP") == "1")
+
+
 BACKEND_FUSED = "fused"
 BACKEND_FAST = "fast"
 _VALID_BACKENDS = (None, BACKEND_FUSED, BACKEND_FAST)
@@ -2285,7 +2293,7 @@ class DiffusionConditioning(nn.Module):
         z = torch.cat([z_trunk.float(), z_rel.float()], dim=-1)
         z = self.z_proj(self.z_input_norm(z))
         # Gated on device: probing CUDA autocast from a forked CPU rank initialises CUDA.
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=z.is_cuda):
+        with torch.autocast(z.device.type, dtype=torch.bfloat16, enabled=_amp_on(z.device)):
             for block in self.z_transitions:
                 z = z + block(z)
         return z
@@ -2936,7 +2944,7 @@ class DiffusionStructureHead(nn.Module):
                 diff_atom_intermediates = dm_out.get("atom_intermediates")
 
             # Reverse diffusion alignment (Kabsch)
-            with torch.autocast(device_type="cuda", enabled=False):
+            with torch.autocast(device_type=x_noisy.device.type, enabled=False):
                 x_noisy = self._weighted_rigid_align(
                     x_noisy.float(), x_denoised.float(), atom_mask, atom_mask
                 )
@@ -3299,8 +3307,23 @@ def compute_lm_hidden_states(
         # input order. ``inverse`` maps each original protein-token to its
         # collapsed residue index.
         keys = torch.stack((asym_b, res_b), dim=1)
-        unique_keys, inverse = torch.unique(keys, dim=0, return_inverse=True)
-        n_unique = unique_keys.size(0)
+        # unique_keys, inverse = torch.unique(keys, dim=0, return_inverse=True)
+        # n_unique = unique_keys.size(0)
+        # HPU: torch.unique(dim=0) fails to compile for some row counts (e.g. 64, 128).
+        # Same inverse via sort + cumsum: pack (asym, res) into one int that sorts
+        # like unique's lexicographic order, then number the groups.
+        if keys.size(0) == 0:  # no protein tokens (e.g. nucleic-acid-only input)
+            inverse, n_unique = keys.new_zeros(0), 0
+        else:
+            res0 = (res_b - res_b.min()).long()
+            packed = asym_b.long() * (res0.max() + 1) + res0
+            sorted_keys, order = torch.sort(packed, stable=True)
+            is_new = torch.ones_like(sorted_keys, dtype=torch.bool)
+            is_new[1:] = sorted_keys[1:] != sorted_keys[:-1]
+            inverse = torch.empty_like(order)
+            inverse[order] = torch.cumsum(is_new.long(), 0) - 1
+            n_unique = int(is_new.sum())
+
         token_positions = torch.arange(keys.size(0), device=device, dtype=torch.long)
         first_pos = torch.full(
             (n_unique,), keys.size(0), device=device, dtype=torch.long
