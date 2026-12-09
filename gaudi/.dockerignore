@@ -1,0 +1,6 @@
+**/__pycache__
+**/*.egg-info
+**/*.bak
+**/*.bak2
+**/*.patched
+.pixi
